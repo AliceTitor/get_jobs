@@ -94,18 +94,23 @@ public class AiService {
 
                 String responseContent;
                 if (endpoint.endsWith("/responses")) {
-                    // Responses API：优先读取 output_text
-                    responseContent = responseObject.optString("output_text", null);
+                    // Responses API：文本在 output[].content[] 里，不存在顶层 output_text
+                    responseContent = extractResponsesOutputText(responseObject);
                     if (responseContent == null || responseContent.isEmpty()) {
-                        // 兜底：尝试从通用 choices/message 结构读取（部分代理/兼容层会返回该结构）
+                        // 兜底：部分兼容层会返回 choices/message 结构
                         try {
                             JSONObject messageObject = responseObject.getJSONArray("choices")
                                     .getJSONObject(0)
                                     .getJSONObject("message");
                             responseContent = messageObject.getString("content");
                         } catch (Exception ignore) {
-                            responseContent = response.body(); // 最后兜底：返回原始文本，避免空值
+                            responseContent = null;
                         }
+                    }
+                    if (responseContent == null || responseContent.isEmpty()) {
+                        // 宁可报错也不要返回原始 JSON：那会被当成打招呼语发给 HR
+                        log.error("Responses API 响应无法解析出文本: {}", response.body());
+                        throw new RuntimeException("AI 响应无法解析出文本内容，请检查模型与接口是否匹配");
                     }
                 } else {
                     // Chat Completions API
@@ -177,13 +182,75 @@ public class AiService {
 
     /**
      * 粗略识别需要使用 Responses API 的模型（o-系列、4.1、reasoner 等）
+     *
+     * 注意：OpenAI 之外的模型常把版本号里的 "4.1" 写进名字（如 DeepSeek v4.1、
+     * Qwen 4.1），它们走的是标准 chat/completions 而不是 Responses API。
+     * 误判的后果不是报错而是静默污染：Responses 响应体里没有顶层 output_text，
+     * 兜底逻辑取不到内容就把整个响应体 JSON 当文本返回，最终被当作打招呼语发出去。
      */
     private boolean isResponsesModel(String model) {
         if (model == null) return false;
         String m = model.toLowerCase();
+        // 非 OpenAI 系模型一律走 chat/completions，不做 Responses 猜测
+        if (!isOpenAiFamilyModel(m)) return false;
         return m.contains("o1") || m.contains("o3") || m.contains("o4")
                 || m.contains("4.1") || m.contains("reasoner")
                 || m.contains("4o-mini") || m.contains("gpt-4o-mini");
+    }
+
+    /**
+     * 判断是否为 OpenAI 自家的模型（只有它们才可能只支持 Responses API）。
+     */
+    private boolean isOpenAiFamilyModel(String model) {
+        String m = model.trim();
+        // "deepseek/deepseek-v4.1-flash" 这类带厂商前缀的 provider 路径一律不算 OpenAI
+        if (m.contains("/")) return false;
+        boolean openAiish = m.startsWith("o1") || m.startsWith("o3") || m.startsWith("o4")
+                || m.startsWith("gpt-") || m.startsWith("chatgpt");
+        // 排除常见第三方模型名的干扰
+        if (m.contains("deepseek") || m.contains("qwen") || m.contains("glm")
+                || m.contains("kimi") || m.contains("minimax") || m.contains("claude")
+                || m.contains("gemini") || m.contains("llama") || m.contains("mistral")) {
+            return false;
+        }
+        return openAiish;
+    }
+
+    /**
+     * 从 Responses API 响应体中提取 assistant 的文本内容。
+     *
+     * Responses 规范里文本位于 output[].content[].text（type=output_text），
+     * 并不存在顶层 output_text 字段；部分兼容层才额外提供该字段。
+     *
+     * @return 提取到的文本；提取不到时返回 null
+     */
+    private String extractResponsesOutputText(JSONObject resp) {
+        String top = resp.optString("output_text", null);
+        if (top != null && !top.isEmpty()) return top;
+
+        JSONArray output = resp.optJSONArray("output");
+        if (output == null) return null;
+
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < output.length(); i++) {
+            JSONObject item = output.optJSONObject(i);
+            if (item == null) continue;
+            // 跳过 reasoning 条目，只要真正的回答
+            if ("reasoning".equals(item.optString("type"))) continue;
+            JSONArray content = item.optJSONArray("content");
+            if (content == null) continue;
+            for (int j = 0; j < content.length(); j++) {
+                JSONObject part = content.optJSONObject(j);
+                if (part == null) continue;
+                if (!"output_text".equals(part.optString("type"))) continue;
+                String text = part.optString("text", "");
+                if (!text.isEmpty()) {
+                    if (sb.length() > 0) sb.append('\n');
+                    sb.append(text);
+                }
+            }
+        }
+        return sb.length() > 0 ? sb.toString() : null;
     }
 
     /**
@@ -223,7 +290,8 @@ public class AiService {
             HttpResponse<String> response = client.send(request, HttpResponse.BodyHandlers.ofString());
             if (response.statusCode() == 200) {
                 JSONObject resp = new JSONObject(response.body());
-                String outputText = resp.optString("output_text", null);
+                // 文本在 output[].content[] 里，不存在顶层 output_text
+                String outputText = extractResponsesOutputText(resp);
                 if (outputText != null && !outputText.isEmpty()) {
                     return outputText;
                 }
@@ -235,8 +303,9 @@ public class AiService {
                     return messageObject.getString("content");
                 } catch (Exception ignore) {
                 }
-                // 无法解析则直接返回原始体，避免空值中断流程
-                return response.body();
+                // 宁可报错也不要返回原始 JSON：那会被当成打招呼语发给 HR
+                log.error("Responses API 响应无法解析出文本: {}", response.body());
+                throw new RuntimeException("AI 响应无法解析出文本内容，请检查模型与接口是否匹配");
             }
             log.error("Responses API 调用失败: status={}, endpoint={}, body={}", response.statusCode(), endpoint, response.body());
             throw new RuntimeException("AI请求失败，状态码: " + response.statusCode() + ", 详情: " + response.body());

@@ -1077,6 +1077,35 @@ public class Boss {
                     return false;
                 }
             }
+            // 5. AI智能生成打招呼语
+            // 【必须在点击沟通入口之前判定】点击「立即沟通」可能消耗平台每日沟通额度，
+            // 若先点后判，AI 拒绝的岗位也会白扣一次额度。JD 来自列表卡片阶段的
+            // /wapi/zpgeek/job/detail.json 响应（job.getJobInfo()），此处无需额外请求。
+            String aiMessage = null;
+            if (!repeatChat && Boolean.TRUE.equals(config.getEnableAI())) {
+                String jd = job.getJobInfo();
+                if (jd == null || jd.isBlank()) {
+                    log.info("JD为空，无法AI判定，跳过当前岗位（未点击沟通） | 公司：{} | 岗位：{}",
+                            job.getCompanyName(), job.getJobName());
+                    if (progressCallback != null) {
+                        progressCallback.accept("JD为空，跳过：" + job.getJobName(), 0, 0);
+                    }
+                    return false;
+                }
+                AiMessageDecision decision = generateAiMessage(keyword, job.getJobName(), jd);
+                if (decision.skipCurrentJob()) {
+                    log.info("AI返回false，跳过当前岗位投递（未点击沟通） | 公司：{} | 岗位：{}",
+                            job.getCompanyName(), job.getJobName());
+                    if (progressCallback != null) {
+                        progressCallback.accept("AI判断不匹配，跳过当前岗位：" + job.getJobName(), 0, 0);
+                    }
+                    try { detailPage.close(); } catch (Exception ignore) {}
+                    return false;
+                }
+                aiMessage = decision.message();
+            }
+
+            // 6. 判定通过后才点击沟通入口，进入聊天页
             BossChatNavigator.Chat chat = navigator.open(chatBtn.first(), repeatChat,
                     Boolean.TRUE.equals(config.getAllowRepeatChat()), shouldStopCallback, 20_000);
             if (chat == null) return false;
@@ -1092,24 +1121,6 @@ public class Boss {
             }
             Locator inputLocator = chat.input();
 
-            // 5. AI智能生成打招呼语
-            String aiMessage = null;
-            if (!repeatChat && Boolean.TRUE.equals(config.getEnableAI())) {
-                String jd = job.getJobInfo();
-                if (jd != null && !jd.isEmpty()) {
-                    AiMessageDecision decision = generateAiMessage(keyword, job.getJobName(), jd);
-                    if (decision.skipCurrentJob()) {
-                        log.info("AI返回false，跳过当前岗位投递 | 公司：{} | 岗位：{}",
-                                job.getCompanyName(), job.getJobName());
-                        if (progressCallback != null) {
-                            progressCallback.accept("AI判断不匹配，跳过当前岗位：" + job.getJobName(), 0, 0);
-                        }
-                        try { detailPage.close(); } catch (Exception ignore) {}
-                        return false;
-                    }
-                    aiMessage = decision.message();
-                }
-            }
             String message = repeatChat ? repeatMessage : (isValidString(aiMessage) ? aiMessage : config.getSayHi());
 
             // 6. 输入打招呼语
@@ -1711,7 +1722,14 @@ public class Boss {
             if (isAiRejectResponse(result)) {
                 return new AiMessageDecision(true, null);
             }
-            return new AiMessageDecision(false, result);
+            // 清掉模型偶尔加在前面的「第二类：」「结果B：」这类分类标签
+            String cleaned = stripAiLabel(result);
+            if (!isValidString(cleaned)) {
+                // 清完后为空（说明整段只有标签），退回兜底话术，不发空消息
+                log.warn("AI返回内容清理后为空，改用兜底招呼语 | 岗位：{}", jobName);
+                return new AiMessageDecision(false, config.getSayHi());
+            }
+            return new AiMessageDecision(false, cleaned);
         } catch (Exception e) {
             log.warn("AI请求失败，使用原有打招呼语: {}", e.getMessage());
             return new AiMessageDecision(false, config.getSayHi());
@@ -1721,10 +1739,37 @@ public class Boss {
     /**
      * 只把独立的 false（允许引号、反引号和常见句末标点）识别为拒绝，
      * 避免正常招呼语中偶然出现 false 字样时误跳过企业。
+     * <p>
+     * 2026-12-08 补：模型有时会在 false 后面附一段括号解释（例如
+     * "false（该岗为媒体广告，建议跳过）"），这种也必须判为拒绝，
+     * 否则整段解释会被当成招呼语发给 HR。
      */
     private boolean isAiRejectResponse(String result) {
-        return result != null
-                && result.trim().matches("(?i)^[*`'\"\\s]*false[*`'\"。.!！\\s]*$");
+        if (result == null) {
+            return false;
+        }
+        String trimmed = result.trim();
+        if (trimmed.matches("(?i)^[*`'\"\\s]*false[*`'\"。.!！\\s]*$")) {
+            return true;
+        }
+        // false 开头且后面紧跟括号/冒号/破折号等解释性符号，视为拒绝
+        return trimmed.matches("(?i)^[*`'\"\\s]*false\\s*[（(:：\\-—–].*$")
+                || trimmed.matches("(?i)^[*`'\"\\s]*false\\s+.*$");
+    }
+
+    /**
+     * 清理模型偶尔加在招呼语前面的分类标签（如「第二类：」「结果B：」「招呼语：」）。
+     * 这类前缀一旦发出去会让 HR 觉得是模板群发。
+     */
+    private String stripAiLabel(String message) {
+        if (message == null) {
+            return null;
+        }
+        String cleaned = message.trim();
+        cleaned = cleaned.replaceFirst(
+                "(?i)^(结果\\s*[AB]|第[一二三四1-4]类|招呼语|打招呼语|回复|答案)\\s*[：:、.．\\-—–]\\s*",
+                "");
+        return cleaned.trim();
     }
 
     private String buildDefaultPrompt(String introduce, String keyword, String jobName, String jd) {
